@@ -1,0 +1,77 @@
+<launch>
+  <arg name="use_rviz" default="true"/>
+  <arg name="rviz_config" default="$(find cooperative_target_simulator)/rviz/cooperative_target_simulator.rviz"/>
+
+  <node pkg="cooperative_target_simulator" type="cooperative_target_simulator_node" name="cooperative_target_simulator" output="screen">
+    <param name="base_frame" value="fog"/>
+    <param name="world_frame" value="world"/>
+
+    <param name="cloud_in" value="/lslidar_point_cloud"/>
+    <param name="cloud_frame" value="laser_link"/>
+    <param name="gps_in" value="/fix"/>
+    <param name="imu_in" value="/imu/data"/>
+
+    <param name="cloud_out" value="/sim_coop_points"/>
+    <param name="rel_state_out" value="/coop_targets/rel_state"/>
+    <param name="global_state_out" value="/coop_targets/global_state"/>
+    <param name="marker_out" value="/coop_targets/markers"/>
+
+    <!-- 若你的 IMU orientation 表示 base->world（常见），保持 true；若已是 world->base，设为 false -->
+    <param name="imu/quaternion_is_base_in_world" value="true"/>
+
+    <param name="cuboid/length" value="1"/>
+    <param name="cuboid/width" value="0.5"/>
+    <param name="cuboid/height" value="0.8"/>
+
+    <!-- 典型 镭神 32线 激光雷达 垂直角（可按你的雷达型号替换） -->
+    <rosparam param="lidar/vertical_angles_deg">[-16.0, -15.0, -14.0, -13.0, -12.0, -11.0, -10.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]</rosparam>
+    <param name="lidar/horizontal_resolution_deg" value="0.18"/>
+
+    <param name="occlusion/range_margin" value="0.15"/>
+
+    <param name="target/count" value="2"/>
+    <!-- follow_gps=true（默认）：initial_pos/velocity 为车体系；可用 accel_b 与正弦项让相对速度随时间变化 -->
+    <param name="target/follow_gps" value="true"/>
+    <!-- 约束目标与自车的水平距离范围（单位：m） -->
+    <param name="target/dist_min" value="5.0"/>
+    <param name="target/dist_max" value="30.0"/>
+    <rosparam param="target/0/initial_pos">[0, 3.0, 0.0]</rosparam>
+    <rosparam param="target/0/velocity">[0.0, 0.1, 0.0]</rosparam>
+    <rosparam param="target/0/accel_b">[0.0, 0.0, 0.0]</rosparam>
+    <param name="target/0/vel_b_horiz_max" value="8.0"/>
+    <param name="target/0/rel_speed_sine_amp" value="1.0"/>
+    <param name="target/0/rel_speed_sine_hz" value="0.08"/>
+    <param name="target/0/rel_speed_sine_phase_deg" value="0.0"/>
+    <param name="target/0/yaw" value="0.0"/>
+
+    <rosparam param="target/1/initial_pos">[0, -3.0, 0.0]</rosparam>
+    <rosparam param="target/1/velocity">[0, 0.1, 0.0]</rosparam>
+    <rosparam param="target/1/accel_b">[0.0, 0.0, 0.0]</rosparam>
+    <param name="target/1/vel_b_horiz_max" value="6.0"/>
+    <param name="target/1/rel_speed_sine_amp" value="0.8"/>
+    <param name="target/1/rel_speed_sine_hz" value="0.06"/>
+    <param name="target/1/yaw" value="0.0"/>
+
+    <!-- 主车(本机) 3D 框，发布到 cloud_frame(雷达坐标系) -->
+    <param name="ego/enable_marker" value="true"/>
+    <param name="ego/length" value="1"/>
+    <param name="ego/width" value="0.5"/>
+    <param name="ego/height" value="0.8"/>
+  </node>
+
+  <node if="$(arg use_rviz)"
+        pkg="rviz"
+        type="rviz"
+        name="cooperative_target_simulator_rviz"
+        args="-d $(arg rviz_config)"/>
+
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_gps" args="0 0 0 1.12085 0 0 base_link /gps" />
+  
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_fog" args="0 0 0 0 0 0 base_link fog" />
+  
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_laser_link" args="0 0 0 1.57 0 0 base_link laser_link" />
+  
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_mems" args="0 0 0 0 0 0 base_link mems" />
+
+</launch>
+

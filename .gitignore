@@ -1,0 +1,19 @@
+# ROS 
+build/
+devel/
+install/
+log/
+CATKIN_IGNORE
+COLCON_IGNORE
+
+
+*.pyc
+__pycache__/
+*.o
+*.so
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
