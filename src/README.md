@@ -30,7 +30,7 @@ roslaunch cooperative_target_simulator cooperative_target_simulator.launch
 ## 参数说明（节选）
 
 - `~base_frame`：默认 `base_link`
-- `~world_frame`：默认 `world`（局部 ENU 世界系）
+- `~world_frame`：全局坐标系名，默认 **`world`**（局部 ENU）；与 `nav_to_trans_bag` 等工具发布的 **world→base_link** 父系名一致。旧 bag 仅 **gps→base_link** 时可用 launch 的 **`use_world_gps_bridge`** 桥接
 - `~target/count`：默认 2
 - `~target/0/initial_pos`：目标0世界系初始位置 `[x,y,z]` (m)
 - `~target/0/velocity`：目标0世界系速度 `[vx,vy,vz]` (m/s)

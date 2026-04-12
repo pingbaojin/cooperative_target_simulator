@@ -8,7 +8,7 @@ Panels:
         - /PointCloud21
         - /MarkerArray1
       Splitter Ratio: 0.5
-    Tree Height: 650
+    Tree Height: 677
   - Class: rviz/Selection
     Name: Selection
   - Class: rviz/Tool Properties
@@ -17,12 +17,16 @@ Panels:
       - /2D Nav Goal1
       - /Publish Point1
     Name: Tool Properties
-    Splitter Ratio: 0.588679
+    Splitter Ratio: 0.5886790156364441
   - Class: rviz/Views
     Expanded:
       - /Current View1
     Name: Views
     Splitter Ratio: 0.5
+Preferences:
+  PromptSaveOnExit: true
+Toolbars:
+  toolButtonStyle: 2
 Visualization Manager:
   Class: ""
   Displays:
@@ -32,7 +36,7 @@ Visualization Manager:
       Color: 160; 160; 164
       Enabled: true
       Line Style:
-        Line Width: 0.03
+        Line Width: 0.029999999329447746
         Value: Lines
       Name: Grid
       Normal Cell Count: 0
@@ -65,27 +69,27 @@ Visualization Manager:
       Queue Size: 10
       Selectable: true
       Size (Pixels): 3
-      Size (m): 0.05
+      Size (m): 0.05000000074505806
       Style: Flat Squares
       Topic: /sim_coop_points
       Unreliable: false
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
-    - Alpha: 0.7
-      Class: rviz/MarkerArray
+    - Class: rviz/MarkerArray
       Enabled: true
       Marker Topic: /coop_targets/markers
       Name: MarkerArray
       Namespaces:
         coop_targets: true
+        ego_vehicle: true
       Queue Size: 10
       Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
     Default Light: true
-    Fixed Frame: base_link
+    Fixed Frame: world
     Frame Rate: 30
   Name: root
   Tools:
@@ -96,7 +100,10 @@ Visualization Manager:
     - Class: rviz/FocusCamera
     - Class: rviz/Measure
     - Class: rviz/SetInitialPose
+      Theta std deviation: 0.2617993950843811
       Topic: /initialpose
+      X std deviation: 0.5
+      Y std deviation: 0.5
     - Class: rviz/SetGoal
       Topic: /move_base_simple/goal
     - Class: rviz/PublishPoint
@@ -106,29 +113,33 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz/Orbit
-      Distance: 35
+      Distance: 20.687091827392578
       Enable Stereo Rendering:
-        Stereo Eye Separation: 0.06
+        Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
+      Field of View: 0.7853981852531433
       Focal Point:
         X: 0
         Y: 0
         Z: 0
+      Focal Shape Fixed Size: true
+      Focal Shape Size: 0.05000000074505806
+      Invert Z Axis: false
       Name: Current View
-      Near Clip Distance: 0.01
-      Pitch: 0.6
+      Near Clip Distance: 0.009999999776482582
+      Pitch: 1.299999713897705
       Target Frame: <Fixed Frame>
-      Value: Orbit (rviz)
-      Yaw: 0.8
+      Yaw: 0.10000009089708328
+    Saved: ~
 Window Geometry:
   Displays:
     collapsed: false
   Height: 900
   Hide Left Dock: false
   Hide Right Dock: false
-  QMainWindow State: 000000ff00000000fd0000000400000000000001560000033efc0200000008fb000000100044006900730070006c00610079007301000000000000018f000000df00fffffffb0000001e00530065006c0065006300740069006f006e0000000195000000a90000007b00fffffffb0000001c0054006f006f006c002000500072006f00700065007200740069006500730100000244000000b3000000b300fffffffb0000000a0056006900650077007301000002fb00000043000000a700fffffffb0000001200480065006c00700000000000000000003e0000003e00fffffffb0000000c0053007400610074007500730000000344000000fa0000009800ffffff000000010000010f0000033efc0200000001fb0000000a0056006900650077007301000000000000033e0000009700ffffff0000033e0000000000000004000000040000000800000008fc00000000
+  QMainWindow State: 000000ff00000000fd0000000200000000000001560000032efc0200000002fb000000100044006900730070006c006100790073010000003b0000032e000000c700fffffffb0000001200530065006c0065006300740069006f006e0000000261000001080000005c00ffffff000000010000013b0000032efc0200000002fb0000001e0054006f006f006c002000500072006f0070006500720074006900650073010000003b000001110000005c00fffffffb0000000a00560069006500770073010000015200000217000000a000ffffff0000033f0000032e00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Selection:
     collapsed: false
   Tool Properties:
@@ -137,4 +148,4 @@ Window Geometry:
     collapsed: false
   Width: 1500
   X: 100
-  Y: 60
+  Y: 32

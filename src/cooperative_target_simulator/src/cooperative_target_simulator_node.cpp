@@ -2,6 +2,9 @@
  * @file cooperative_target_simulator_node.cpp
  * @brief 协同目标点云仿真节点
  *
+ * 全局坐标系由参数 `world_frame` 指定，默认名为 **world**（局部 ENU，与 `global_state`、TF 一致）。
+ * 与 nav→bag 工具一致：bag 中 Transform 为 **p_parent = R·p_child + t**（父=world，子=base_link）。本节点 lookupTransform(base, world) 得 **p_b = R·p_w + t**（world→base），语义与 tf2 一致。
+ *
  * @copyright Copyright (c) 2025 pingbaojin
  * @license BSD-3-Clause（与 package.xml 中声明一致）
  *
@@ -28,6 +31,11 @@
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2/exceptions.h>
+
+#include <cooperative_target_simulator/CoopTargetsTelemetry.h>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -37,6 +45,7 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <limits>
 
 namespace
 {
@@ -48,6 +57,59 @@ inline double wrapToPi(double a)
   while (a > M_PI) a -= 2.0 * M_PI;
   while (a < -M_PI) a += 2.0 * M_PI;
   return a;
+}
+
+// 水平方位 az 是否落在以 center 为中心、半宽 half_width 的短弧上（处理 ±π 环绕，避免 az_i 连续区间漏扫）
+inline bool azimuthInSector(double az, double center, double half_width)
+{
+  return std::abs(wrapToPi(az - center)) <= half_width + 1e-6;
+}
+
+// tf2 规范坐标系名不带前导 '/'；参数与 bag 中可能带 '/'，统一后便于与 Buffer 内已有帧匹配
+inline std::string tfFrameCanonical(std::string s)
+{
+  while (!s.empty() && s.front() == '/')
+    s.erase(0, 1);
+  return s;
+}
+
+struct TfStampLookupResult
+{
+  geometry_msgs::TransformStamped tf;
+  bool used_latest_time{false};  // true：按点云时间查失败，已改用 ros::Time(0) 最新位姿
+};
+
+// 先按 stamp 查询；失败时再试最新位姿（适用于播包初期 TF 未到、或点云时间与 /tf 时间基不一致）
+inline TfStampLookupResult lookupTfStampOrLatest(tf2_ros::Buffer& buf,
+                                                 const std::string& target_raw,
+                                                 const std::string& source_raw,
+                                                 const ros::Time& stamp)
+{
+  TfStampLookupResult out;
+  const std::string target = tfFrameCanonical(target_raw);
+  const std::string source = tfFrameCanonical(source_raw);
+  const ros::Duration d_short(0.05);
+  const ros::Duration d_long(0.2);
+  try
+  {
+    out.tf = buf.lookupTransform(target, source, stamp, d_short);
+    return out;
+  }
+  catch (const tf2::TransformException& e0)
+  {
+    if (stamp.isZero())
+      throw;
+    try
+    {
+      out.tf = buf.lookupTransform(target, source, ros::Time(0), d_long);
+      out.used_latest_time = true;
+      return out;
+    }
+    catch (const tf2::TransformException&)
+    {
+      throw e0;
+    }
+  }
 }
 
 struct EcefOrigin
@@ -132,7 +194,6 @@ struct TargetState
                     double sim_time_sec,
                     const Eigen::Matrix3d& R_bw,
                     const Eigen::Vector3d& base_pos_w,
-                    double base_yaw_w,
                     double target_dist_min,
                     double target_dist_max)
   {
@@ -179,7 +240,12 @@ struct TargetState
     }
 
     pos_w = base_pos_w + R_bw * offset_b;
-    yaw_w = wrapToPi(base_yaw_w + yaw_rel);
+    // 目标姿态：车体系内绕 +Z_b 转 yaw_rel，再映射到世界（与平面 yaw_w=base+yaw 在水平路面等价；有横滚俯仰时仍以车体纵轴为基准）
+    {
+      const Eigen::Matrix3d R_wt = R_bw * Eigen::AngleAxisd(yaw_rel, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      const Eigen::Vector3d x_w = R_wt * Eigen::Vector3d::UnitX();
+      yaw_w = std::atan2(x_w.y(), x_w.x());
+    }
   }
 };
 
@@ -241,19 +307,27 @@ class CooperativeTargetSimulatorNode
 {
 public:
   explicit CooperativeTargetSimulatorNode(ros::NodeHandle nh, ros::NodeHandle pnh)
-    : nh_(std::move(nh)), pnh_(std::move(pnh))
+    : nh_(std::move(nh)), pnh_(std::move(pnh)), tf_buffer_(ros::Duration(10.0)), tf_listener_(tf_buffer_)
   {
-    pnh_.param<std::string>("base_frame", base_frame_, "fog");
+    pnh_.param<std::string>("base_frame", base_frame_, "base_link");
     pnh_.param<std::string>("world_frame", world_frame_, "world");
+    // true：world↔base 位姿从 /tf 查询（lookupTransform(base, world)）；false：沿用 GPS+IMU
+    pnh_.param<bool>("localization/use_tf_world_base", use_tf_world_base_, false);
+    // TF 不可用时是否回退到 GPS+IMU（建议 true，避免无 TF 时节点完全不工作）
+    pnh_.param<bool>("localization/tf_fallback_gps_imu", tf_fallback_gps_imu_, true);
+    // true：周期性打印位姿来源、TF 是否回退到最新时刻、ENU 航向两种定义，便于与 KF-GINS 对照
+    pnh_.param<bool>("localization/debug_pose", debug_pose_, false);
 
     pnh_.param<std::string>("cloud_in", cloud_in_, "/lslidar_point_cloud");
     pnh_.param<std::string>("cloud_frame", cloud_frame_, "laser_link");
     pnh_.param<std::string>("gps_in", gps_in_, "/fix");
-    pnh_.param<std::string>("imu_in", imu_in_, "/imu/data");
+    // 空字符串：不订阅 IMU（位姿由 TF 提供，或 GPS 回退时用单位姿态）
+    pnh_.param<std::string>("imu_in", imu_in_, "");
 
     pnh_.param<std::string>("cloud_out", cloud_out_, "/sim_coop_points");
     pnh_.param<std::string>("rel_state_out", rel_state_out_, "/coop_targets/rel_state");
     pnh_.param<std::string>("global_state_out", global_state_out_, "/coop_targets/global_state");
+    pnh_.param<std::string>("telemetry_out", telemetry_out_, "/coop_targets/telemetry");
     pnh_.param<std::string>("marker_out", marker_out_, "/coop_targets/markers");
 
     pnh_.param<double>("cuboid/length", cuboid_L_, 4.5);
@@ -264,6 +338,8 @@ public:
     pnh_.getParam("lidar/vertical_angles_deg", vert_angles_deg_);
 
     pnh_.param<double>("occlusion/range_margin", range_margin_, 0.15);
+    // true：原始点按实际射线与长方体求最近遮挡距离（推荐）；false：按离散束线 (az_i,ring) 近似（更快）
+    pnh_.param<bool>("occlusion/use_per_point_ray", occlusion_use_per_point_ray_, true);
 
     pnh_.param<bool>("imu/quaternion_is_base_in_world", imu_q_is_base_in_world_, true);
 
@@ -325,13 +401,29 @@ public:
       for (int i = 0; i < 32; ++i) vert_angles_deg_[i] = -16.0 + i * (31.0 / 31.0);
     }
 
+    base_frame_ = tfFrameCanonical(std::move(base_frame_));
+    world_frame_ = tfFrameCanonical(std::move(world_frame_));
+    cloud_frame_ = tfFrameCanonical(std::move(cloud_frame_));
+
     gps_sub_ = nh_.subscribe(gps_in_, 50, &CooperativeTargetSimulatorNode::onGps, this);
-    imu_sub_ = nh_.subscribe(imu_in_, 200, &CooperativeTargetSimulatorNode::onImu, this);
+    if (!imu_in_.empty())
+      imu_sub_ = nh_.subscribe(imu_in_, 200, &CooperativeTargetSimulatorNode::onImu, this);
     cloud_sub_ = nh_.subscribe(cloud_in_, 10, &CooperativeTargetSimulatorNode::onCloud, this);
+
+    ROS_INFO("frames: global (world_frame/ENU)=%s  base=%s  cloud=%s",
+             world_frame_.c_str(),
+             base_frame_.c_str(),
+             cloud_frame_.c_str());
+    if (use_tf_world_base_)
+      ROS_INFO("localization: TF lookupTransform(%s <- %s) for world<->base; debug_pose=%s",
+               base_frame_.c_str(),
+               world_frame_.c_str(),
+               debug_pose_ ? "on" : "off");
 
     cloud_pub_ = nh_.advertise<sensor_msgs::PointCloud2>(cloud_out_, 10);
     rel_state_pub_ = nh_.advertise<geometry_msgs::PoseArray>(rel_state_out_, 10);
     global_state_pub_ = nh_.advertise<geometry_msgs::PoseArray>(global_state_out_, 10);
+    telemetry_pub_ = nh_.advertise<cooperative_target_simulator::CoopTargetsTelemetry>(telemetry_out_, 10);
     marker_pub_ = nh_.advertise<visualization_msgs::MarkerArray>(marker_out_, 10);
   }
 
@@ -372,7 +464,6 @@ private:
     // 为了统一后续计算，我们内部存储 world->base 的旋转 q_wb。
     Eigen::Quaterniond q_in(q.w(), q.x(), q.y(), q.z());
     base_q_wb_ = imu_q_is_base_in_world_ ? q_in.conjugate() : q_in;
-    last_imu_stamp_ = msg->header.stamp;
     have_imu_ = true;
   }
 
@@ -386,29 +477,90 @@ private:
                         msg->header.frame_id.c_str());
       return;
     }
-    if (msg->header.frame_id != cloud_frame_)
-    {
-      ROS_WARN_THROTTLE(1.0,
-                        "Frame not unified: cloud frame '%s' != base_frame '%s'. "
-                        "Set base_frame to cloud frame or add TF transform before this node.",
-                        msg->header.frame_id.c_str(),
-                        cloud_frame_.c_str());
-      return;
-    }
 
     // 必须严格同步输出频率：每来一帧点云就处理一帧、用同一个 stamp 发布
-    EcefOrigin origin_copy;
-    Eigen::Vector3d base_pos_w;
-    Eigen::Quaterniond base_q_wb;
-    {
-      std::lock_guard<std::mutex> lk(mutex_);
-      origin_copy = origin_;
-      base_pos_w = base_pos_w_;
-      base_q_wb = base_q_wb_;
-    }
-    if (!origin_copy.initialized || !have_gps_ || !have_imu_) return;
-
     const ros::Time stamp = msg->header.stamp;
+
+    Eigen::Vector3d base_pos_w = Eigen::Vector3d::Zero();
+    Eigen::Quaterniond base_q_wb_local = Eigen::Quaterniond::Identity();
+    Eigen::Matrix3d R_wb = Eigen::Matrix3d::Identity();
+    bool have_world_base_pose = false;
+    bool pose_uses_tf{false};
+    bool tf_world_used_latest{false};
+    ros::Time tf_world_stamp;
+
+    if (use_tf_world_base_ && base_frame_ != world_frame_)
+    {
+      try
+      {
+        const TfStampLookupResult wb = lookupTfStampOrLatest(tf_buffer_, base_frame_, world_frame_, stamp);
+        const geometry_msgs::TransformStamped& tf_wb = wb.tf;
+        tf_world_used_latest = wb.used_latest_time;
+        tf_world_stamp = tf_wb.header.stamp;
+        // lookupTransform(target, source)：点从 source → target，即 p_b = R * p_w + t
+        base_q_wb_local = Eigen::Quaterniond(tf_wb.transform.rotation.w,
+                                             tf_wb.transform.rotation.x,
+                                             tf_wb.transform.rotation.y,
+                                             tf_wb.transform.rotation.z);
+        base_q_wb_local.normalize();
+        R_wb = base_q_wb_local.toRotationMatrix();
+        const Eigen::Vector3d t(tf_wb.transform.translation.x,
+                                tf_wb.transform.translation.y,
+                                tf_wb.transform.translation.z);
+        const Eigen::Matrix3d R_bw = R_wb.transpose();
+        base_pos_w = -R_bw * t;
+        have_world_base_pose = true;
+        pose_uses_tf = true;
+      }
+      catch (const tf2::TransformException& ex)
+      {
+        ROS_WARN_THROTTLE(1.0, "TF %s <- %s : %s", base_frame_.c_str(), world_frame_.c_str(), ex.what());
+      }
+    }
+
+    if (!have_world_base_pose)
+    {
+      if (use_tf_world_base_ && !tf_fallback_gps_imu_) return;
+      EcefOrigin origin_copy;
+      {
+        std::lock_guard<std::mutex> lk(mutex_);
+        origin_copy = origin_;
+        base_pos_w = base_pos_w_;
+        base_q_wb_local = base_q_wb_;
+      }
+      if (!origin_copy.initialized || !have_gps_ || (!imu_in_.empty() && !have_imu_)) return;
+      R_wb = base_q_wb_local.toRotationMatrix();
+      have_world_base_pose = true;
+      pose_uses_tf = false;
+    }
+
+    // p_laser = R_lb * p_base + t_lb（lookupTransform(cloud, base) 为 base -> cloud）
+    Eigen::Matrix3d R_lb = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_lb = Eigen::Vector3d::Zero();
+    bool tf_laser_used_latest{false};
+    if (base_frame_ != cloud_frame_)
+    {
+      try
+      {
+        const TfStampLookupResult lb = lookupTfStampOrLatest(tf_buffer_, cloud_frame_, base_frame_, stamp);
+        tf_laser_used_latest = lb.used_latest_time;
+        const geometry_msgs::TransformStamped& tf_msg = lb.tf;
+        const Eigen::Quaterniond q(tf_msg.transform.rotation.w,
+                                   tf_msg.transform.rotation.x,
+                                   tf_msg.transform.rotation.y,
+                                   tf_msg.transform.rotation.z);
+        R_lb = q.normalized().toRotationMatrix();
+        t_lb = Eigen::Vector3d(tf_msg.transform.translation.x,
+                               tf_msg.transform.translation.y,
+                               tf_msg.transform.translation.z);
+      }
+      catch (const tf2::TransformException& ex)
+      {
+        ROS_WARN_THROTTLE(1.0, "TF %s -> %s failed: %s", base_frame_.c_str(), cloud_frame_.c_str(), ex.what());
+        return;
+      }
+    }
+    const Eigen::Matrix3d R_bl = R_lb.transpose();  // laser -> base 旋转，p_base = R_bl*(p_laser - t_lb)
 
     // 以点云时间步进目标
     double dt = 0.0;
@@ -420,12 +572,39 @@ private:
     last_cloud_stamp_ = stamp;
     if (std::isfinite(dt) && dt > 0.0) follow_sim_time_ += dt;
 
-    // 构造 T_w^b（world->base 变换）
-    // 这里假设 IMU orientation 表示 base 在 world 中的姿态：q_wb（旋转 world->base）
-    const Eigen::Matrix3d R_wb = base_q_wb.toRotationMatrix();
+    // T_w^b：world→base 旋转 R_wb；平移由 base_pos_w（GPS/IMU 路径）或 TF 推导
     const Eigen::Matrix3d R_bw = R_wb.transpose();
-    // 主车在 ENU 平面内的航向（与 R_bw 的平面投影一致）
+    // 主车在 ENU 平面内的航向：从 +东 逆时针到前向在水平面投影角（与 yawToQuat 一致）；导航常见「相对北」见 debug_pose
     const double base_yaw_w = std::atan2(R_bw(1, 0), R_bw(0, 0));
+    const double yaw_from_north = std::atan2(R_bw(0, 0), R_bw(1, 0));  // 前向相对 +北，常与 KF-GINS 航向可比
+
+    if (debug_pose_)
+    {
+      ROS_INFO_THROTTLE(
+          1.0,
+          "[debug_pose] src=%s | TF_latest(world)=%d laser=%d | p_%s=(%.3f,%.3f,%.3f) | "
+          "yaw_east_deg=%.2f yaw_north_deg=%.2f | cloud_t=%.3f tf_w_t=%.3f dt_ms=%.1f",
+          pose_uses_tf ? "TF" : "GPS_FALLBACK",
+          tf_world_used_latest ? 1 : 0,
+          tf_laser_used_latest ? 1 : 0,
+          world_frame_.c_str(),
+          base_pos_w.x(),
+          base_pos_w.y(),
+          base_pos_w.z(),
+          base_yaw_w * kRad2Deg,
+          yaw_from_north * kRad2Deg,
+          stamp.toSec(),
+          pose_uses_tf ? tf_world_stamp.toSec() : -1.0,
+          pose_uses_tf ? (stamp - tf_world_stamp).toSec() * 1000.0 : 0.0);
+      if (pose_uses_tf && tf_world_used_latest)
+        ROS_WARN_THROTTLE(2.0,
+                          "[debug_pose] world<->base used TF latest time (not cloud stamp); check "
+                          "use_sim_time / bag clock if world appears to slide vs vehicle");
+      if (!pose_uses_tf && use_tf_world_base_)
+        ROS_WARN_THROTTLE(2.0,
+                          "[debug_pose] world<->base from GPS/IMU fallback, not /tf; set "
+                          "localization/tf_fallback_gps_imu:=false or fix TF lookup");
+    }
 
     auto worldToBase = [&](const Eigen::Vector3d& p_w) -> Eigen::Vector3d {
       return R_wb * (p_w - base_pos_w);
@@ -440,7 +619,7 @@ private:
     {
       // GPS 跟随：相对量在车体系积分，世界坐标 = 主车位置 + 旋转后的相对位移
       for (auto& t : targets_)
-        t.updateFollow(dt, follow_sim_time_, R_bw, base_pos_w, base_yaw_w, target_dist_min_, target_dist_max_);
+        t.updateFollow(dt, follow_sim_time_, R_bw, base_pos_w, target_dist_min_, target_dist_max_);
     }
     else
     {
@@ -467,7 +646,8 @@ private:
       }
     }
 
-    // 生成注入点，同时建立每束线的目标最近距离表（用于遮挡）
+    // 生成注入点：每束线 (az_i,ring) 只保留最近回波（模拟激光单次返回）；同时供束线近似遮挡使用
+    std::unordered_map<BeamKey, std::pair<float, pcl::PointXYZI>, BeamKeyHash> beam_closest;
     std::unordered_map<BeamKey, float, BeamKeyHash> beam_min_range;
     pcl::PointCloud<pcl::PointXYZI>::Ptr injected(new pcl::PointCloud<pcl::PointXYZI>());
     injected->header.frame_id = cloud_frame_;
@@ -485,33 +665,34 @@ private:
     {
       const auto& t = targets_[ti];
       const Eigen::Vector3d p_t_w = t.pos_w;
-      const Eigen::Quaterniond q_wt = yawToQuat(t.yaw_w);  // yaw-only
+      // v_w = R_wt * v_t；follow 模式：R_wt = R_bw * R_z(yaw_rel)（车体系内相对航向）
+      const Eigen::Matrix3d R_wt =
+          follow_gps_
+              ? (R_bw * Eigen::AngleAxisd(t.yaw_rel, Eigen::Vector3d::UnitZ()).toRotationMatrix())
+              : yawToQuat(t.yaw_w).toRotationMatrix();
 
-      // T_b^t: base->target (position in base + rotation base->target)
       const Eigen::Vector3d p_t_b = worldToBase(p_t_w);
-      // R_bt = R_wb * R_wt ??? 我们有 R_wb (world->base). 目标姿态 q_wt 是 world->target (yaw).
-      // 需要 base->target: R_bt = R_wt * R_bw，其中 R_bw = R_wb^{-1}
-      const Eigen::Matrix3d R_wt = q_wt.toRotationMatrix();
-      const Eigen::Matrix3d R_bt = R_wt * R_bw;
+      // v_w = R_bw * v_b = R_wt * v_t  =>  v_t = R_wt^T * R_bw * v_b
+      const Eigen::Matrix3d R_tb = R_wt.transpose() * R_bw;
 
-      // 先粗算目标在 base 下的方位范围，限制 az 扫描范围，减少计算
-      const double az_center = std::atan2(p_t_b.y(), p_t_b.x());
-      const double dist_xy = std::hypot(p_t_b.x(), p_t_b.y());
+      // 束线索引 (az_i, ring) 在 laser_link 中定义；p_t_l 用于水平角扇区（与 d_l 一致）
+      const Eigen::Vector3d p_t_l = R_lb * p_t_b + t_lb;
+      const double dist_xy = std::hypot(p_t_l.x(), p_t_l.y());
       const double radius = std::hypot(halfL, halfW);
-      const double az_half = std::asin(std::min(1.0, radius / std::max(1e-3, dist_xy)));
-
-      const double az_min = az_center - az_half;
-      const double az_max = az_center + az_half;
-      int az_i_min = static_cast<int>(std::floor((wrapToPi(az_min) + M_PI) / horiz_res_rad));
-      int az_i_max = static_cast<int>(std::ceil((wrapToPi(az_max) + M_PI) / horiz_res_rad));
-      if (az_i_min < 0) az_i_min = 0;
-      if (az_i_max >= az_bins) az_i_max = az_bins - 1;
-      if (az_i_max < az_i_min) std::swap(az_i_min, az_i_max);
+      double az_center = 0.0;
+      double az_half = M_PI;
+      if (dist_xy > 1e-6)
+      {
+        az_center = std::atan2(p_t_l.y(), p_t_l.x());
+        az_half = std::asin(std::min(1.0, radius / std::max(1e-3, dist_xy)));
+      }
+      // 不再用 [az_i_min,az_i_max] 连续 bin：跨越 ±π 时会漏束线，导致部分目标无点云且与 marker 不符
 
       // 每个束线：在目标坐标系做射线-盒子求交
-      for (int az_i = az_i_min; az_i <= az_i_max; ++az_i)
+      for (int az_i = 0; az_i < az_bins; ++az_i)
       {
         const double az = (static_cast<double>(az_i) + 0.5) * horiz_res_rad - M_PI;
+        if (!azimuthInSector(az, az_center, az_half)) continue;
         const double cos_az = std::cos(az);
         const double sin_az = std::sin(az);
 
@@ -521,36 +702,70 @@ private:
           const double cos_el = std::cos(el);
           const double sin_el = std::sin(el);
 
-          Eigen::Vector3d d_b(cos_el * cos_az, cos_el * sin_az, sin_el);
-          d_b.normalize();
+          // 束线方向在雷达系 laser_link；在 base_link 下求姿态与求交，再变回 laser_link 输出
+          Eigen::Vector3d d_l(cos_el * cos_az, cos_el * sin_az, sin_el);
+          d_l.normalize();
+          const Eigen::Vector3d d_base = R_bl * d_l;
+          const Eigen::Vector3d o_base = -R_bl * t_lb;
 
-          // ray in target frame
-          // x_t = R_bt * (x_b - p_t_b), ray: x_b = s * d_b  => x_t = (-R_bt * p_t_b) + s * (R_bt * d_b)
-          const Eigen::Vector3d o_t = -R_bt * p_t_b;
-          const Eigen::Vector3d d_t = R_bt * d_b;
+          // 目标系下射线：o_t、d_t 为同一自由矢量从 base 表示变换到 target：v_t = R_tb * v_b
+          const Eigen::Vector3d o_t = R_tb * (o_base - p_t_b);
+          const Eigen::Vector3d d_t = R_tb * d_base;
 
           double t_hit = 0.0;
           if (!rayBoxIntersection(o_t, d_t, half, &t_hit)) continue;
 
-          const Eigen::Vector3d hit_t = o_t + t_hit * d_t;
-          const Eigen::Vector3d hit_b = p_t_b + R_bt.transpose() * hit_t;  // target->base: R_bt^T
+          const Eigen::Vector3d hit_b = o_base + t_hit * d_base;
+          const Eigen::Vector3d hit_l = R_lb * hit_b + t_lb;
 
-          const float range = static_cast<float>(hit_b.norm());
+          const float range = static_cast<float>(hit_l.norm());
           if (!std::isfinite(range) || range <= 0.1f) continue;
 
           pcl::PointXYZI pt;
-          pt.x = static_cast<float>(hit_b.x());
-          pt.y = static_cast<float>(hit_b.y());
-          pt.z = static_cast<float>(hit_b.z());
+          pt.x = static_cast<float>(hit_l.x());
+          pt.y = static_cast<float>(hit_l.y());
+          pt.z = static_cast<float>(hit_l.z());
           pt.intensity = 200.0f + static_cast<float>(ti);
-          injected->points.push_back(pt);
 
-          BeamKey key{az_i, ring};
-          auto it = beam_min_range.find(key);
-          if (it == beam_min_range.end() || range < it->second) beam_min_range[key] = range;
+          const BeamKey key{az_i, ring};
+          const auto it = beam_closest.find(key);
+          if (it == beam_closest.end() || range < it->second.first)
+          {
+            beam_closest[key] = {range, pt};
+            beam_min_range[key] = range;
+          }
         }
       }
     }
+
+    injected->points.reserve(beam_closest.size());
+    for (const auto& kv : beam_closest) injected->points.push_back(kv.second.second);
+
+    // 沿单位方向 d_l 与所有目标长方体求最近遮挡距离（激光系下距离）
+    auto nearestOcclusionRangeLaser = [&](const Eigen::Vector3d& d_l_unit) -> float {
+      Eigen::Vector3d d_base = R_bl * d_l_unit;
+      d_base.normalize();
+      const Eigen::Vector3d o_base = -R_bl * t_lb;
+      float best = std::numeric_limits<float>::infinity();
+      for (const auto& t : targets_)
+      {
+        const Eigen::Vector3d p_t_b = worldToBase(t.pos_w);
+        const Eigen::Matrix3d R_wt =
+            follow_gps_
+                ? (R_bw * Eigen::AngleAxisd(t.yaw_rel, Eigen::Vector3d::UnitZ()).toRotationMatrix())
+                : yawToQuat(t.yaw_w).toRotationMatrix();
+        const Eigen::Matrix3d R_tb = R_wt.transpose() * R_bw;
+        const Eigen::Vector3d o_t = R_tb * (o_base - p_t_b);
+        const Eigen::Vector3d d_t = R_tb * d_base;
+        double t_hit = 0.0;
+        if (!rayBoxIntersection(o_t, d_t, half, &t_hit)) continue;
+        const Eigen::Vector3d hit_b = o_base + t_hit * d_base;
+        const Eigen::Vector3d hit_l = R_lb * hit_b + t_lb;
+        const float r = static_cast<float>(hit_l.norm());
+        if (std::isfinite(r) && r > 0.1f && r < best) best = r;
+      }
+      return best;
+    };
 
     // 输入点云转 PCL
     pcl::PointCloud<pcl::PointXYZI>::Ptr raw(new pcl::PointCloud<pcl::PointXYZI>());
@@ -588,12 +803,23 @@ private:
         }
       }
 
-      const BeamKey key{az_i, ring_best};
-      const auto it = beam_min_range.find(key);
-      if (it != beam_min_range.end())
+      bool occluded = false;
+      if (occlusion_use_per_point_ray_)
       {
-        if (range > it->second + static_cast<float>(range_margin_)) continue;  // 被目标遮挡：剔除
+        const Eigen::Vector3d d_unit(static_cast<double>(p.x) / static_cast<double>(range),
+                                     static_cast<double>(p.y) / static_cast<double>(range),
+                                     static_cast<double>(p.z) / static_cast<double>(range));
+        const float r_block = nearestOcclusionRangeLaser(d_unit);
+        if (std::isfinite(r_block) && static_cast<double>(range) > static_cast<double>(r_block) + range_margin_)
+          occluded = true;
       }
+      else
+      {
+        const BeamKey key{az_i, ring_best};
+        const auto it = beam_min_range.find(key);
+        if (it != beam_min_range.end() && range > it->second + static_cast<float>(range_margin_)) occluded = true;
+      }
+      if (occluded) continue;
       filtered->points.push_back(p);
     }
 
@@ -607,46 +833,68 @@ private:
     cloud_pub_.publish(out);
 
     geometry_msgs::PoseArray pa;
-    pa.header = out.header;
+    pa.header.stamp = out.header.stamp;
+    pa.header.frame_id = base_frame_;
     pa.poses.reserve(targets_.size());
+
+    geometry_msgs::PoseArray pa_global;
+    pa_global.header.stamp = out.header.stamp;
+    pa_global.header.frame_id = world_frame_;
+    pa_global.poses.reserve(targets_.size());
+
+    cooperative_target_simulator::CoopTargetsTelemetry tel;
+    tel.header.stamp = out.header.stamp;
+    tel.header.frame_id = base_frame_;
+    tel.targets.reserve(targets_.size());
+
+    const double base_yaw_w_now = std::atan2(R_bw(1, 0), R_bw(0, 0));
 
     for (const auto& t : targets_)
     {
-      geometry_msgs::Pose pose;
       const Eigen::Vector3d p_b = worldToBase(t.pos_w);
+
+      const Eigen::Matrix3d R_wt =
+          follow_gps_
+              ? (R_bw * Eigen::AngleAxisd(t.yaw_rel, Eigen::Vector3d::UnitZ()).toRotationMatrix())
+              : yawToQuat(t.yaw_w).toRotationMatrix();
+
+      geometry_msgs::Pose pose;
       pose.position.x = p_b.x();
       pose.position.y = p_b.y();
       pose.position.z = p_b.z();
 
-      // 目标相对姿态：仅 yaw（base系）
-      // yaw_b = yaw_w - yaw_base(w)
-      const Eigen::Matrix3d R_wb_now = base_q_wb.toRotationMatrix();
-      const Eigen::Matrix3d R_bw_now = R_wb_now.transpose();  // base->world
-      const double base_yaw_w = std::atan2(R_bw_now(1, 0), R_bw_now(0, 0));
-      const double yaw_b = wrapToPi(t.yaw_w - base_yaw_w);
-      const Eigen::Quaterniond q_b = yawToQuat(yaw_b);
+      // follow：相对航向即车体系绕 +Z 的 yaw_rel；非 follow：平面航向差
+      const double yaw_b = follow_gps_ ? wrapToPi(t.yaw_rel) : wrapToPi(t.yaw_w - base_yaw_w_now);
+      const Eigen::Quaterniond q_b =
+          follow_gps_ ? Eigen::Quaterniond(Eigen::AngleAxisd(t.yaw_rel, Eigen::Vector3d::UnitZ()))
+                      : yawToQuat(yaw_b);
       pose.orientation = tf2::toMsg(tf2::Quaternion(q_b.x(), q_b.y(), q_b.z(), q_b.w()));
       pa.poses.push_back(pose);
-    }
 
-    rel_state_pub_.publish(pa);
-
-    // 发布目标在全局坐标系(world_frame_)下的位置和航向
-    geometry_msgs::PoseArray pa_global;
-    pa_global.header = out.header;
-    pa_global.header.frame_id = world_frame_;
-    pa_global.poses.reserve(targets_.size());
-    for (const auto& t : targets_)
-    {
       geometry_msgs::Pose pose_w;
       pose_w.position.x = t.pos_w.x();
       pose_w.position.y = t.pos_w.y();
       pose_w.position.z = t.pos_w.z();
-      const Eigen::Quaterniond q_w = yawToQuat(t.yaw_w);
+      const Eigen::Quaterniond q_w(R_wt);
       pose_w.orientation = tf2::toMsg(tf2::Quaternion(q_w.x(), q_w.y(), q_w.z(), q_w.w()));
       pa_global.poses.push_back(pose_w);
+
+      cooperative_target_simulator::CoopTargetTelemetry row;
+      row.distance_3d = p_b.norm();
+      row.distance_xy = std::hypot(p_b.x(), p_b.y());
+      row.yaw_relative_rad = yaw_b;
+      row.orientation_relative = pose.orientation;
+      row.yaw_global_rad = t.yaw_w;
+      row.position_enu.x = t.pos_w.x();
+      row.position_enu.y = t.pos_w.y();
+      row.position_enu.z = t.pos_w.z();
+      row.orientation_global = pose_w.orientation;
+      tel.targets.push_back(row);
     }
+
+    rel_state_pub_.publish(pa);
     global_state_pub_.publish(pa_global);
+    telemetry_pub_.publish(tel);
 
     visualization_msgs::MarkerArray ma;
     ma.markers.reserve(targets_.size() + 1 + (ego_enable_marker_ ? 1 : 0));
@@ -689,18 +937,21 @@ private:
       m.type = visualization_msgs::Marker::CUBE;
       m.action = visualization_msgs::Marker::ADD;
 
-      // 与遮挡/注入一致：直接用同一套 world->target 与 world->base 关系求 base(lidar)->target
+      // base_link 下目标位姿，再变到 laser_link 与点云一致
       const Eigen::Vector3d p_t_b = worldToBase(t.pos_w);
-      m.pose.position.x = p_t_b.x();
-      m.pose.position.y = p_t_b.y();
-      m.pose.position.z = p_t_b.z();
-
-      const Eigen::Quaterniond q_wt = yawToQuat(t.yaw_w);  // world->target
-      const Eigen::Matrix3d R_wt = q_wt.toRotationMatrix();
-      const Eigen::Matrix3d R_bt = R_wt * R_bw;            // base(lidar)->target
-      const Eigen::Matrix3d R_tb = R_bt.transpose();       // target->base (用于Marker pose朝向)
-      const Eigen::Quaterniond q_tb(R_tb);
-      m.pose.orientation = tf2::toMsg(tf2::Quaternion(q_tb.x(), q_tb.y(), q_tb.z(), q_tb.w()));
+      const Eigen::Matrix3d R_wt =
+          follow_gps_
+              ? (R_bw * Eigen::AngleAxisd(t.yaw_rel, Eigen::Vector3d::UnitZ()).toRotationMatrix())
+              : yawToQuat(t.yaw_w).toRotationMatrix();
+      const Eigen::Matrix3d R_tb = R_wt.transpose() * R_bw;
+      const Eigen::Matrix3d R_bt = R_tb.transpose();  // v_b = R_bt * v_t（target→body）
+      const Eigen::Matrix3d R_lt = R_lb * R_bt;       // target→laser
+      const Eigen::Vector3d p_t_l = R_lb * p_t_b + t_lb;
+      m.pose.position.x = p_t_l.x();
+      m.pose.position.y = p_t_l.y();
+      m.pose.position.z = p_t_l.z();
+      const Eigen::Quaterniond q_lt(R_lt);
+      m.pose.orientation = tf2::toMsg(tf2::Quaternion(q_lt.x(), q_lt.y(), q_lt.z(), q_lt.w()));
       m.scale.x = cuboid_L_;
       m.scale.y = cuboid_W_;
       m.scale.z = cuboid_H_;
@@ -732,6 +983,9 @@ private:
 
   std::string base_frame_;
   std::string world_frame_;
+  bool use_tf_world_base_{false};
+  bool tf_fallback_gps_imu_{true};
+  bool debug_pose_{false};
   std::string cloud_in_;
   std::string cloud_frame_;
   std::string gps_in_;
@@ -739,6 +993,7 @@ private:
   std::string cloud_out_;
   std::string rel_state_out_;
   std::string global_state_out_;
+  std::string telemetry_out_;
   std::string marker_out_;
 
   ros::Subscriber gps_sub_;
@@ -748,14 +1003,17 @@ private:
   ros::Publisher cloud_pub_;
   ros::Publisher rel_state_pub_;
   ros::Publisher global_state_pub_;
+  ros::Publisher telemetry_pub_;
   ros::Publisher marker_pub_;
+
+  tf2_ros::Buffer tf_buffer_;
+  tf2_ros::TransformListener tf_listener_;
 
   std::mutex mutex_;
   EcefOrigin origin_;
   Eigen::Vector3d base_pos_w_{Eigen::Vector3d::Zero()};
   Eigen::Quaterniond base_q_wb_{Eigen::Quaterniond::Identity()};
   ros::Time last_gps_stamp_;
-  ros::Time last_imu_stamp_;
   bool have_gps_{false};
   bool have_imu_{false};
 
@@ -769,6 +1027,7 @@ private:
   double horiz_res_deg_{0.2};
   std::vector<double> vert_angles_deg_;
   double range_margin_{0.15};
+  bool occlusion_use_per_point_ray_{true};
   bool imu_q_is_base_in_world_{true};
   bool follow_gps_{true};
   bool ego_enable_marker_{true};

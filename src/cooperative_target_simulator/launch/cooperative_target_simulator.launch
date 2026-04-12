@@ -1,63 +1,91 @@
 <launch>
   <arg name="use_rviz" default="true"/>
   <arg name="rviz_config" default="$(find cooperative_target_simulator)/rviz/cooperative_target_simulator.rviz"/>
+  <!-- 全局固定系名，须与 bag/定位里父坐标系一致。数据工具 12.nav_to_trans_bag.py 发布 world→base_link（ENU、首帧原点）时保持 world -->
+  <arg name="world_frame" default="world"/>
+  <!-- 仅当 /tf 仍是旧版「gps→base_link」而无 world→base 时设为 true：补发静态 world→gps（单位阵）。若 bag 已是 world→base_link 则保持 false -->
+  <arg name="use_world_gps_bridge" default="false"/>
 
   <node pkg="cooperative_target_simulator" type="cooperative_target_simulator_node" name="cooperative_target_simulator" output="screen">
-    <param name="base_frame" value="fog"/>
-    <param name="world_frame" value="world"/>
+    <!-- 与 IMU 车体系一致；目标几何在 base_link 下计算，再经 TF 变到 cloud_frame 发布点云 -->
+    <param name="base_frame" value="base_link"/>
+    <param name="world_frame" value="$(arg world_frame)"/>
+
+    <!-- localization：lookupTransform(base_link <- world_frame)。标准 bag：world→base_link；旧 bag：gps→base_link 时请开 use_world_gps_bridge -->
+    <!-- world↔base_link 位姿：true 从 TF；false 用 GPS（可选 IMU） -->
+    <param name="localization/use_tf_world_base" value="true"/>
+    <!-- 仅播 bag、无 /fix 时建议 false，避免 TF 异常时混入 GPS -->
+    <param name="localization/tf_fallback_gps_imu" value="false"/>
+    <!-- true：打印位姿来源、TF 时间对齐、ENU 航向 -->
+    <param name="localization/debug_pose" value="false"/>
 
     <param name="cloud_in" value="/lslidar_point_cloud"/>
     <param name="cloud_frame" value="laser_link"/>
     <param name="gps_in" value="/fix"/>
-    <param name="imu_in" value="/imu/data"/>
+    <!-- 需要 IMU 朝向时再设置，例如 <param name="imu_in" value="/imu/data"/> -->
 
     <param name="cloud_out" value="/sim_coop_points"/>
     <param name="rel_state_out" value="/coop_targets/rel_state"/>
     <param name="global_state_out" value="/coop_targets/global_state"/>
+    <param name="telemetry_out" value="/coop_targets/telemetry"/>
     <param name="marker_out" value="/coop_targets/markers"/>
 
     <!-- 若你的 IMU orientation 表示 base->world（常见），保持 true；若已是 world->base，设为 false -->
     <param name="imu/quaternion_is_base_in_world" value="true"/>
 
-    <param name="cuboid/length" value="1"/>
+    <!-- <param name="cuboid/length" value="1"/>
     <param name="cuboid/width" value="0.5"/>
-    <param name="cuboid/height" value="0.8"/>
+    <param name="cuboid/height" value="0.8"/> -->
+
+    <param name="cuboid/length" value="4"/>
+    <param name="cuboid/width" value="1.5"/>
+    <param name="cuboid/height" value="1.2"/>
 
     <!-- 典型 镭神 32线 激光雷达 垂直角（可按你的雷达型号替换） -->
     <rosparam param="lidar/vertical_angles_deg">[-16.0, -15.0, -14.0, -13.0, -12.0, -11.0, -10.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]</rosparam>
     <param name="lidar/horizontal_resolution_deg" value="0.18"/>
 
     <param name="occlusion/range_margin" value="0.15"/>
+    <!-- true：按点真实射线与长方体求遮挡（推荐）；false：按离散束线近似（更快） -->
+    <param name="occlusion/use_per_point_ray" value="true"/>
 
     <param name="target/count" value="2"/>
     <!-- follow_gps=true（默认）：initial_pos/velocity 为车体系；可用 accel_b 与正弦项让相对速度随时间变化 -->
     <param name="target/follow_gps" value="true"/>
     <!-- 约束目标与自车的水平距离范围（单位：m） -->
-    <param name="target/dist_min" value="5.0"/>
+    <param name="target/dist_min" value="2.0"/>
     <param name="target/dist_max" value="30.0"/>
-    <rosparam param="target/0/initial_pos">[0, 3.0, 0.0]</rosparam>
-    <rosparam param="target/0/velocity">[0.0, 0.1, 0.0]</rosparam>
+    <rosparam param="target/0/initial_pos">[0, -3.0, 0.0]</rosparam>
+    <rosparam param="target/0/velocity">[0.0, 0.0, 0.0]</rosparam>
     <rosparam param="target/0/accel_b">[0.0, 0.0, 0.0]</rosparam>
     <param name="target/0/vel_b_horiz_max" value="8.0"/>
-    <param name="target/0/rel_speed_sine_amp" value="1.0"/>
+    <param name="target/0/rel_speed_sine_amp" value="0.0"/>
     <param name="target/0/rel_speed_sine_hz" value="0.08"/>
     <param name="target/0/rel_speed_sine_phase_deg" value="0.0"/>
-    <param name="target/0/yaw" value="0.0"/>
+    <param name="target/0/yaw" value="0"/>
 
-    <rosparam param="target/1/initial_pos">[0, -3.0, 0.0]</rosparam>
-    <rosparam param="target/1/velocity">[0, 0.1, 0.0]</rosparam>
+    <rosparam param="target/1/initial_pos">[5, 0, 0.0]</rosparam>
+    <rosparam param="target/1/velocity">[0, 0.0, 0.0]</rosparam>
     <rosparam param="target/1/accel_b">[0.0, 0.0, 0.0]</rosparam>
     <param name="target/1/vel_b_horiz_max" value="6.0"/>
-    <param name="target/1/rel_speed_sine_amp" value="0.8"/>
+    <param name="target/1/rel_speed_sine_amp" value="0.0"/>
     <param name="target/1/rel_speed_sine_hz" value="0.06"/>
-    <param name="target/1/yaw" value="0.0"/>
+    <param name="target/1/yaw" value="0"/>
 
-    <!-- 主车(本机) 3D 框，发布到 cloud_frame(雷达坐标系) -->
+    <!-- 主车 3D 框：frame_id = base_frame（base_link） -->
     <param name="ego/enable_marker" value="true"/>
-    <param name="ego/length" value="1"/>
+    <!-- <param name="ego/length" value="1"/>
     <param name="ego/width" value="0.5"/>
-    <param name="ego/height" value="0.8"/>
+    <param name="ego/height" value="0.8"/> -->
+
+    <param name="ego/length" value="4"/>
+    <param name="ego/width" value="1.5"/>
+    <param name="ego/height" value="1.2"/>
   </node>
+
+  <node if="$(arg use_world_gps_bridge)"
+        pkg="tf2_ros" type="static_transform_publisher" name="world_to_gps_bridge"
+        args="0 0 0 0 0 0 world gps"/>
 
   <node if="$(arg use_rviz)"
         pkg="rviz"
@@ -65,11 +93,13 @@
         name="cooperative_target_simulator_rviz"
         args="-d $(arg rviz_config)"/>
 
-  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_gps" args="0 0 0 1.12085 0 0 base_link /gps" />
-  
+  <!-- 勿与车载/定位栈重复发布 gps↔base_link：若外部已有 gps→base_link 或 base_link→gps，再发一条会成环（Invalid frame tree... loop） -->
+  <!-- 单机需要 gps 在 base_link 下时再自行取消注释并确保全系统仅此一处定义该边 -->
+  <!-- <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_gps" args="0 0 0 -1.12085 0 0 base_link gps" /> -->
+
   <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_fog" args="0 0 0 0 0 0 base_link fog" />
   
-  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_laser_link" args="0 0 0 1.57 0 0 base_link laser_link" />
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_laser_link" args="0 0 0 -1.57 0 0 base_link laser_link" />
   
   <node pkg="tf2_ros" type="static_transform_publisher" name="base_to_mems" args="0 0 0 0 0 0 base_link mems" />
 
